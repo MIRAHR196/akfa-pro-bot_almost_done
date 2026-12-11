@@ -1,12 +1,13 @@
+import ast
 import base64
 import io
 import numpy as np
+import onnxruntime as ort
 from fastapi import FastAPI, Depends, UploadFile, File, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from PIL import Image, ImageDraw
-from ultralytics import YOLO
 
 from database import Base, engine, get_db
 import models
@@ -14,7 +15,22 @@ import models
 Base.metadata.create_all(bind=engine)
 app = FastAPI(title="Akfa Pro API", description="Deraza va eshiklar narxi hamda AI o'lchov backend")
 
-yolo_model = YOLO("exp-4.pt")
+ort_session = ort.InferenceSession("exp-4.onnx", providers=["CPUExecutionProvider"])
+ORT_INPUT_NAME = ort_session.get_inputs()[0].name
+_inp_shape = ort_session.get_inputs()[0].shape
+ORT_IMGSZ = int(_inp_shape[2]) if isinstance(_inp_shape[2], int) else 640
+
+_meta_names = ort_session.get_modelmeta().custom_metadata_map.get("names")
+YOLO_CLASSES = ast.literal_eval(_meta_names) if _meta_names else {
+    0: "acp_panel",
+    1: "akfa_door",
+    2: "akfa_window",
+    3: "empty_akfa_window",
+    4: "empty_door",
+    5: "old_door",
+    6: "old_window",
+    7: "small_window",
+}
 
 COLOR_NAMES = {
     1: "Oq",
@@ -22,6 +38,61 @@ COLOR_NAMES = {
     3: "Jigarrang (Yodviy)",
     4: "Oltin dub",
 }
+
+
+def run_yolo_onnx(img: Image.Image, conf_thres: float = 0.35):
+    iw, ih = img.size
+    imgsz = ORT_IMGSZ
+    scale = min(imgsz / iw, imgsz / ih)
+    nw, nh = int(round(iw * scale)), int(round(ih * scale))
+    pad_x, pad_y = (imgsz - nw) // 2, (imgsz - nh) // 2
+
+    canvas = Image.new("RGB", (imgsz, imgsz), (114, 114, 114))
+    canvas.paste(img.resize((nw, nh), Image.Resampling.BILINEAR), (pad_x, pad_y))
+    inp = np.transpose(np.array(canvas, dtype=np.float32) / 255.0, (2, 0, 1))[None, ...]
+
+    out = ort_session.run(None, {ORT_INPUT_NAME: inp})[0][0]
+    raw_boxes = []
+
+    if out.ndim == 2 and out.shape[1] == 6:
+        for x1, y1, x2, y2, conf, cls_id in out:
+            if conf >= conf_thres:
+                raw_boxes.append((float(x1), float(y1), float(x2), float(y2), float(conf), int(cls_id)))
+    else:
+        preds = out.T
+        for row in preds:
+            scores = row[4:]
+            cls_id = int(np.argmax(scores))
+            conf = float(scores[cls_id])
+            if conf >= conf_thres:
+                cx, cy, bw, bh = row[:4]
+                raw_boxes.append((cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2, conf, cls_id))
+        raw_boxes.sort(key=lambda b: b[4], reverse=True)
+        kept = []
+        while raw_boxes:
+            best = raw_boxes.pop(0)
+            kept.append(best)
+
+            def _iou(a, b):
+                ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+                ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+                area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+                return inter / (area_a + area_b - inter + 1e-6)
+
+            raw_boxes = [b for b in raw_boxes if b[5] != best[5] or _iou(best, b) < 0.45]
+        raw_boxes = kept
+
+    final_boxes = []
+    for x1, y1, x2, y2, conf, cls_id in raw_boxes:
+        rx1 = max(0.0, (x1 - pad_x) / scale)
+        ry1 = max(0.0, (y1 - pad_y) / scale)
+        rx2 = min(float(iw), (x2 - pad_x) / scale)
+        ry2 = min(float(ih), (y2 - pad_y) / scale)
+        label = YOLO_CLASSES.get(cls_id, str(cls_id))
+        final_boxes.append((rx1, ry1, rx2, ry2, conf, label))
+    return final_boxes
 
 
 def detect_frame_color(img: Image.Image, x1: float, y1: float, x2: float, y2: float):
@@ -144,38 +215,30 @@ async def measure_image(file: UploadFile = File(...)):
     draw_img = img.copy()
     draw = ImageDraw.Draw(draw_img)
 
-    results = yolo_model(img, conf=0.35, imgsz=1280)
     detections = []
     has_old = False
     has_empty = False
     akfa_boxes = []
 
-    if results and len(results[0].boxes) > 0:
-        for box in results[0].boxes:
-            cls_id = int(box.cls[0])
-            conf = float(box.conf[0])
-            label = yolo_model.names[cls_id]
-            x1, y1, x2, y2 = box.xyxy[0].tolist()
+    for x1, y1, x2, y2, conf, label in run_yolo_onnx(img, conf_thres=0.35):
+        if (y2 - y1) <= (x2 - x1) * 1.25:
+            if label == "empty_door":
+                label = "empty_akfa_window"
+            elif label == "akfa_door":
+                label = "akfa_window"
 
-            # Kvadrat/keng romlarni adashib eshik deb olmaslik uchun proporsiya himoyasi
-            if (y2 - y1) <= (x2 - x1) * 1.25:
-                if label == "empty_door":
-                    label = "empty_akfa_window"
-                elif label == "akfa_door":
-                    label = "akfa_window"
+        detections.append({"label": label, "confidence": round(conf, 2)})
 
-            detections.append({"label": label, "confidence": round(conf, 2)})
+        if label in ("old_door", "old_window") and conf >= 0.75:
+            has_old = True
+        elif label.startswith("empty_"):
+            has_empty = True
+        elif label in ("akfa_door", "akfa_window", "acp_panel", "small_window"):
+            akfa_boxes.append((x1, y1, x2, y2))
 
-            if label in ("old_door", "old_window") and conf >= 0.75:
-                has_old = True
-            elif label.startswith("empty_"):
-                has_empty = True
-            elif label in ("akfa_door", "akfa_window", "acp_panel", "small_window"):
-                akfa_boxes.append((x1, y1, x2, y2))
-
-            box_color = "#EF4444" if "old_" in label else ("#22C55E" if label.startswith("empty_") else "#3B82F6")
-            draw.rectangle([x1, y1, x2, y2], outline=box_color, width=4)
-            draw.text((x1 + 4, max(4, y1 - 16)), f"{label} {int(conf * 100)}%", fill=box_color)
+        box_color = "#EF4444" if "old_" in label else ("#22C55E" if label.startswith("empty_") else "#3B82F6")
+        draw.rectangle([x1, y1, x2, y2], outline=box_color, width=4)
+        draw.text((x1 + 4, max(4, y1 - 16)), f"{label} {int(conf * 100)}%", fill=box_color)
 
     detected_color = None
     if len(akfa_boxes) == 1:
