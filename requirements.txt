@@ -10,3 +10,4 @@ aiogram
 pillow
 numpy
 onnxruntime
+psycopg[binary]

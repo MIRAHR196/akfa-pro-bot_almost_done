@@ -1,6 +1,7 @@
 from aiogram.utils import token
 token.validate_token = lambda t: True
 
+import os
 import asyncio
 import base64
 import io
