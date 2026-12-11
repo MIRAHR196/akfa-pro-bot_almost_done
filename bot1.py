@@ -28,7 +28,7 @@ TOKEN = "9011171007:AAHwwJ3V_vpgVZbpzxVcV26wm18zMyGXq6M"
 ADMIN_IDS = [8168508214, 861694284]  # Akangizning ID sini ham vergul bilan qo'shasiz
 CARD_NUMBER = "8600 0000 0000 0000 (Akfa Pro)"
 
-BASE_URL = f"[http://127.0.0.1](http://127.0.0.1):{os.getenv('PORT', '8000')}"
+BASE_URL = "http://" + "127.0.0.1:" + os.getenv("PORT", "8000")
 dp = Dispatcher()
 
 ACTIVE_ORDERS: dict[int, dict] = {}
